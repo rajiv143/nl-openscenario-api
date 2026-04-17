@@ -96,24 +96,27 @@ async def generate_scenario(req: GenerateRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
-    # Step 1: Call HuggingFace endpoint
+    # Step 1: Call HuggingFace endpoint (vLLM uses OpenAI-compatible API)
     logger.info(f"Generating scenario for: {req.prompt[:80]}...")
 
+    # Build the URL - ensure we hit the vLLM completions endpoint
+    endpoint_url = HF_ENDPOINT_URL.rstrip("/")
+    if not endpoint_url.endswith("/v1/completions"):
+        endpoint_url = f"{endpoint_url}/v1/completions"
+
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             hf_response = await client.post(
-                HF_ENDPOINT_URL,
+                endpoint_url,
                 headers={
                     "Authorization": f"Bearer {HF_TOKEN}",
                     "Content-Type": "application/json",
                 },
                 json={
-                    "inputs": f"Generate a CARLA driving scenario in JSON format for the following description:\n\n{req.prompt}\n\nJSON:",
-                    "parameters": {
-                        "max_new_tokens": req.max_tokens,
-                        "temperature": req.temperature,
-                        "return_full_text": False,
-                    },
+                    "model": "tgi",
+                    "prompt": f"Generate a CARLA driving scenario in JSON format for the following description:\n\n{req.prompt}\n\nJSON:",
+                    "max_tokens": req.max_tokens,
+                    "temperature": req.temperature,
                 },
             )
             hf_response.raise_for_status()
