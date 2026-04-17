@@ -256,8 +256,107 @@ class JsonToXoscConverter:
         
         return True
     
+    def _find_closest_vehicle(self, model: str) -> str:
+        """Find the closest matching CARLA vehicle model, or return a default"""
+        if model in CARLA_VEHICLES:
+            return model
+        
+        # Try common LLM mistakes: missing year suffix, wrong prefix, etc.
+        model_lower = model.lower().strip()
+        
+        # Direct partial match (e.g. "tesla.model3" -> "vehicle.tesla.model3")
+        for v in CARLA_VEHICLES:
+            if model_lower in v or v.endswith(model_lower.split('.')[-1] if '.' in model_lower else model_lower):
+                self.logger.info(f"Auto-corrected vehicle '{model}' -> '{v}'")
+                return v
+        
+        # Fuzzy match: find vehicle with most matching parts
+        best_match = None
+        best_score = 0
+        model_parts = set(model_lower.replace('-', '.').replace('_', '.').split('.'))
+        for v in CARLA_VEHICLES:
+            v_parts = set(v.lower().split('.'))
+            score = len(model_parts & v_parts)
+            if score > best_score:
+                best_score = score
+                best_match = v
+        
+        if best_match and best_score >= 1:
+            self.logger.info(f"Fuzzy-matched vehicle '{model}' -> '{best_match}' (score={best_score})")
+            return best_match
+        
+        # Default fallback
+        default = 'vehicle.tesla.model3'
+        self.logger.warning(f"Could not match vehicle '{model}', using default: {default}")
+        return default
+    
+    def _fix_pedestrian_model(self, model: str) -> str:
+        """Fix pedestrian model to valid CARLA format walker.pedestrian.XXXX"""
+        if model in CARLA_PEDESTRIANS:
+            return model
+        
+        # Try to extract a number from the model string
+        import re
+        numbers = re.findall(r'\d+', model)
+        if numbers:
+            num = int(numbers[-1])
+            if 1 <= num <= 51:
+                fixed = f'walker.pedestrian.{num:04d}'
+                self.logger.info(f"Auto-corrected pedestrian '{model}' -> '{fixed}'")
+                return fixed
+        
+        # Common LLM mistakes
+        if 'walker' in model.lower() or 'pedestrian' in model.lower():
+            fixed = 'walker.pedestrian.0001'
+            self.logger.info(f"Auto-corrected pedestrian '{model}' -> '{fixed}'")
+            return fixed
+        
+        # Default fallback
+        default = 'walker.pedestrian.0001'
+        self.logger.warning(f"Could not match pedestrian '{model}', using default: {default}")
+        return default
+
+    def _fix_color(self, color: str) -> Optional[str]:
+        """Fix color format to R,G,B or return None if unfixable"""
+        import re
+        # Already valid
+        try:
+            parts = color.split(',')
+            if len(parts) == 3:
+                r, g, b = int(parts[0].strip()), int(parts[1].strip()), int(parts[2].strip())
+                if all(0 <= c <= 255 for c in [r, g, b]):
+                    return f"{r},{g},{b}"
+        except (ValueError, AttributeError):
+            pass
+        
+        # Try extracting numbers from string like "255 0 0" or "(255,0,0)"
+        numbers = re.findall(r'\d+', str(color))
+        if len(numbers) >= 3:
+            r, g, b = int(numbers[0]), int(numbers[1]), int(numbers[2])
+            if all(0 <= c <= 255 for c in [r, g, b]):
+                return f"{r},{g},{b}"
+        
+        # Named colors
+        named_colors = {
+            'red': '255,0,0', 'blue': '0,0,255', 'green': '0,255,0',
+            'white': '255,255,255', 'black': '0,0,0', 'yellow': '255,255,0',
+            'orange': '255,165,0', 'silver': '192,192,192', 'grey': '128,128,128',
+            'gray': '128,128,128',
+        }
+        for name, rgb in named_colors.items():
+            if name in str(color).lower():
+                return rgb
+        
+        self.logger.warning(f"Could not parse color '{color}', removing it")
+        return None
+
     def validate_json(self, data: Dict[str, Any]) -> None:
-        """Validate JSON data against schema and CARLA-specific requirements"""
+        """Validate and auto-correct JSON data for CARLA compatibility.
+        
+        Instead of raising errors for fixable issues, this method
+        auto-corrects common LLM mistakes like invalid model names,
+        missing fields, and malformed values.
+        """
         # Schema validation if available
         if self.schema:
             try:
@@ -277,28 +376,82 @@ class JsonToXoscConverter:
         if detected_map not in CARLA_MAPS:
             self.logger.warning(f"Selected map {detected_map} not in CARLA_MAPS list, proceeding anyway")
         
-        # Validate ego vehicle model
+        # Auto-correct ego vehicle model
         ego_model = data.get('ego_vehicle_model', 'vehicle.tesla.model3')
         if ego_model not in CARLA_VEHICLES:
-            raise ValidationError(f"Invalid ego vehicle model: {ego_model}")
+            data['ego_vehicle_model'] = self._find_closest_vehicle(ego_model)
         
-        # Validate actors
+        # Ensure ego_spawn or ego_start_position exists
+        if 'ego_spawn' not in data and 'ego_start_position' not in data:
+            data['ego_spawn'] = {'criteria': {'lane_type': 'Driving', 'is_intersection': False}}
+            self.logger.info("Added default ego_spawn criteria")
+        
+        # Ensure actors list exists
+        if 'actors' not in data:
+            data['actors'] = []
+        
+        # Auto-correct actors
         for actor in data.get('actors', []):
-            if actor['type'] == 'vehicle':
-                if actor['model'] not in CARLA_VEHICLES:
-                    raise ValidationError(f"Invalid vehicle model: {actor['model']}")
-            elif actor['type'] in ['pedestrian', 'cyclist']:
-                if actor['model'] not in CARLA_PEDESTRIANS:
-                    raise ValidationError(f"Invalid pedestrian model: {actor['model']}")
+            # Ensure actor has required fields
+            if 'id' not in actor:
+                actor['id'] = f"actor_{data['actors'].index(actor)}"
+            if 'type' not in actor:
+                actor['type'] = 'vehicle'
             
-            # Validate color format if present
+            # Auto-correct vehicle models
+            if actor['type'] == 'vehicle':
+                if 'model' not in actor:
+                    actor['model'] = 'vehicle.tesla.model3'
+                elif actor['model'] not in CARLA_VEHICLES:
+                    actor['model'] = self._find_closest_vehicle(actor['model'])
+            
+            # Auto-correct pedestrian models
+            elif actor['type'] in ['pedestrian', 'cyclist']:
+                if 'model' not in actor:
+                    actor['model'] = 'walker.pedestrian.0001'
+                elif actor['model'] not in CARLA_PEDESTRIANS:
+                    actor['model'] = self._fix_pedestrian_model(actor['model'])
+            
+            # Auto-correct color format
             if 'color' in actor:
-                try:
-                    r, g, b = map(int, actor['color'].split(','))
-                    if not all(0 <= c <= 255 for c in [r, g, b]):
-                        raise ValueError
-                except:
-                    raise ValidationError(f"Invalid color format: {actor['color']}")
+                fixed_color = self._fix_color(actor['color'])
+                if fixed_color:
+                    actor['color'] = fixed_color
+                else:
+                    del actor['color']
+            
+            # Ensure spawn criteria exists
+            if 'spawn' not in actor and 'start_position' not in actor:
+                actor['spawn'] = {'criteria': {'lane_type': 'Driving'}}
+                self.logger.info(f"Added default spawn criteria for actor '{actor['id']}'")
+        
+        # Ensure actions list exists and has valid structure
+        if 'actions' not in data:
+            data['actions'] = []
+        
+        for action in data.get('actions', []):
+            # Default trigger type
+            if 'trigger_type' not in action:
+                action['trigger_type'] = 'time'
+            if 'trigger_value' not in action:
+                action['trigger_value'] = 0
+            # Default action type
+            if 'action_type' not in action:
+                action['action_type'] = 'speed'
+            # Default actor_id
+            if 'actor_id' not in action:
+                if data.get('actors'):
+                    action['actor_id'] = data['actors'][0]['id']
+                else:
+                    action['actor_id'] = 'ego'
+        
+        # Default success/timeout values
+        if 'success_distance' not in data:
+            data['success_distance'] = 100
+        if 'timeout' not in data:
+            data['timeout'] = 60
+        if 'collision_allowed' not in data:
+            data['collision_allowed'] = False
     
     def parse_position(self, pos_str: str) -> Tuple[float, float, float, float]:
         """Parse position string 'x,y,z,yaw' with defaults"""
