@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: nl-openscenario-api
+    runtime: docker
+    plan: free
+    envVars:
+      - key: HF_ENDPOINT_URL
+        sync: false
+      - key: HF_TOKEN
+        sync: false
