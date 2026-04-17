@@ -113,7 +113,7 @@ async def generate_scenario(req: GenerateRequest):
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": "tgi",
+                    "model": "calculator143/llama-carla-merged",
                     "prompt": f"Generate a CARLA driving scenario in JSON format for the following description:\n\n{req.prompt}\n\nJSON:",
                     "max_tokens": req.max_tokens,
                     "temperature": req.temperature,
